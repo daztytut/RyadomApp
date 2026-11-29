@@ -1,0 +1,179 @@
+"""Проверки в Chromium. Сервер и база временные, журнал пользователя не затрагивается."""
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from database_fixture import isolated_database
+from urllib.error import URLError
+from urllib.request import urlopen
+
+from playwright.sync_api import expect, sync_playwright
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@contextmanager
+def server(db, port):
+    url = f"http://127.0.0.1:{port}"
+    process = subprocess.Popen(
+        [sys.executable, "-m", "uvicorn", "app.main:app", "--port", str(port)],
+        cwd=ROOT, env={**os.environ, "DATABASE_URL": db}, stdout=subprocess.DEVNULL,
+    )
+    try:
+        for _ in range(100):
+            try:
+                with urlopen(url + "/openapi.json", timeout=1):
+                    break
+            except URLError:
+                if process.poll() is not None:
+                    raise
+                time.sleep(.1)
+        else:
+            raise RuntimeError("Сервер не запустился")
+        yield url
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
+def create(page, url, kind, value, note):
+    page.goto(url + "/measurements/new")
+    page.get_by_label("Тип показателя").select_option(kind)
+    if kind == "pressure":
+        page.get_by_label("Верхнее давление").fill(value[0])
+        page.get_by_label("Нижнее давление").fill(value[1])
+    else:
+        page.get_by_label("Значение").fill(value)
+    page.get_by_label("Заметка").fill(note)
+    page.get_by_role("button", name="Сохранить").click()
+    expect(page.locator(".record").filter(has_text=note)).to_be_visible()
+
+
+def run():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    with isolated_database() as db, sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=os.getenv("CHROMIUM_PATH") or shutil.which("chromium"))
+        page = browser.new_page(timezone_id="Europe/Moscow")
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        with server(db, port) as url:
+            page.goto(url)
+            page.get_by_text("Зарегистрироваться").click()
+            page.get_by_label("Логин").fill("journal-test")
+            page.get_by_label("Пароль").fill("example-password")
+            page.get_by_role("button", name="Создать аккаунт").click()
+            expect(page.get_by_text("Пока нет записей")).to_have_count(5)
+            page.keyboard.press("Tab")
+            expect(page.get_by_text("К содержимому")).to_be_focused()
+            for kind, value, note in [
+                ("pulse", "73", "После отдыха"), ("temperature", "36,7", "Утром"),
+                ("sugar", "5.2", "До завтрака"), ("weight", "69,1", "Вес утром"),
+                ("pressure", ("120", "80"), "После отдыха, давление"),
+            ]:
+                create(page, url, kind, value, note)
+            page.get_by_label("Тип показателя").select_option("pressure")
+            page.get_by_label("Поиск").fill("  ОТДЫХА ")
+            rows = page.locator(".record")
+            expect(rows).to_have_count(1)
+            expect(rows).to_contain_text("120/80")
+            page.get_by_label("Поиск").fill("нет такой заметки")
+            expect(page.get_by_text("По вашему запросу ничего не найдено")).to_be_visible()
+            page.get_by_text("Сбросить").click()
+            expect(rows).to_have_count(5)
+            # Имитируем истечение access JWT в открытой вкладке и наблюдаем обновление.
+            def expire_once(route):
+                route.fulfill(status=401, json={"detail": "Требуется вход"})
+
+            page.route("**/api/journal-profile", expire_once, times=1)
+            with page.expect_response(lambda r: r.url.endswith("/api/auth/refresh") and r.status == 200):
+                page.get_by_role("link", name="Главная", exact=True).click()
+            expect(page.locator(".pressure.metric")).to_contain_text("120/80")
+            page.get_by_role("link", name="История", exact=True).click()
+            expect(rows).to_have_count(5)
+            expect(page.get_by_role("heading", name="История измерений")).to_be_visible()
+            recent_note = rows.first.locator("span").first.inner_text()
+            page.get_by_label("Порядок записей").select_option("asc")
+            expect(rows.last).to_contain_text(recent_note)
+
+            rows.filter(has_text="120/80").get_by_text("Изменить").click()
+            expect(page.get_by_label("Верхнее давление")).to_have_value("120")
+            page.goto(page.url)
+            page.reload()
+            expect(page.get_by_label("Нижнее давление")).to_have_value("80")
+            page.get_by_label("Верхнее давление").fill("125")
+            page.get_by_label("Нижнее давление").fill("85")
+            page.route("**/api/measurements/*", lambda route: route.fulfill(status=503, json={"detail": "Ошибка"}))
+            page.get_by_text("Сохранить изменения").click()
+            expect(page.get_by_text("Не удалось сохранить", exact=False)).to_be_visible()
+            expect(page.get_by_label("Верхнее давление")).to_have_value("125")
+            page.unroute("**/api/measurements/*")
+            page.get_by_text("Сохранить изменения").click()
+            expect(rows.filter(has_text="125/85")).to_be_visible()
+            page.reload()
+            expect(rows.filter(has_text="125/85")).to_be_visible()
+            page.goto(url)
+            expect(page.locator(".pressure.metric")).to_contain_text("125/85")
+            expect(page.locator(".temperature.metric")).to_contain_text("36,7")
+
+        with server(db, port) as url:
+            page.reload()
+            expect(page.locator(".pressure.metric")).to_contain_text("125/85")
+            page.get_by_role("link", name="История", exact=True).click()
+            row = page.locator(".record").filter(has_text="125/85")
+            row.get_by_text("Удалить").click()
+            page.get_by_role("dialog").get_by_text("Отмена").click()
+            expect(row).to_be_visible()
+            row.get_by_text("Удалить").click()
+            page.keyboard.press("Escape")
+            expect(row).to_be_visible()
+            row.get_by_text("Удалить").click()
+            page.get_by_role("dialog").get_by_role("button", name="Удалить").click()
+            expect(row).to_have_count(0)
+            page.reload()
+            expect(page.locator(".record")).to_have_count(4)
+            page.goto(url)
+            expect(page.locator(".pressure.metric")).to_contain_text("Пока нет записей")
+            page.set_viewport_size({"width": 320, "height": 800})
+            page.goto(url + "/measurements/new")
+            page.get_by_label("Значение").fill("72.5")
+            page.get_by_role("button", name="Сохранить").click()
+            expect(page.get_by_role("alert")).to_have_text("Введите целое положительное число.")
+            create(page, url, "pressure", ("119", "79"), "Мобильная запись")
+            page.get_by_text("Изменить", exact=True).first.click()
+            expect(page.get_by_role("heading", name="Редактировать измерение")).to_be_visible()
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            page.get_by_label("Тип показателя").select_option("weight")
+            page.get_by_label("Значение").fill("70,5")
+            page.get_by_text("Сохранить изменения").click()
+            expect(page.locator(".record").filter(has_text="Мобильная запись")).to_contain_text("70,5")
+            page.goto(url + "/measurements/999999/edit")
+            expect(page.get_by_role("alert").filter(has_text="Измерение не найдено")).to_be_visible()
+            page.goto(url + "/unknown")
+            expect(page.get_by_role("heading", name="Страница не найдена")).to_be_visible()
+            page.route("**/api/measurements?*", lambda route: route.abort())
+            page.goto(url + "/measurements")
+            expect(page.get_by_text("Повторить загрузку")).to_be_visible()
+            page.unroute("**/api/measurements?*")
+            page.get_by_text("Повторить загрузку").click()
+            expect(page.locator(".record")).to_have_count(5)
+            page.get_by_role("button", name="Выйти").click()
+            expect(page.get_by_role("heading", name="Вход в журнал")).to_be_visible()
+            page.goto(url + "/measurements/new")
+            expect(page.get_by_role("heading", name="Вход в журнал")).to_be_visible()
+            page.get_by_label("Логин").fill("journal-test")
+            page.get_by_label("Пароль").fill("example-password")
+            page.get_by_role("button", name="Войти").click()
+            expect(page.locator(".metric.pressure")).to_be_visible()
+            assert not errors, errors
+        browser.close()
+    print("Проверки интерфейса в Chromium прошли.")
+
+
+if __name__ == "__main__":
+    run()
