@@ -2,6 +2,7 @@ import { useState } from "react";
 import { loadUser, type User } from "../entities/user/api";
 import { loadJournalProfile } from "../entities/profile/api";
 import { Profile } from "../pages/Profile";
+import { ApiError, checkResponse, fetchResponse } from "../shared/response";
 import { setAccess } from "../shared/session";
 import { Login } from "../pages/Login";
 import { createTheme, ThemeProvider, Button } from "@mui/material";
@@ -12,6 +13,7 @@ import {
   NavLink,
   Outlet,
   useNavigation,
+  useNavigate,
   useLoaderData,
   useRevalidator,
   useRouteError,
@@ -28,16 +30,16 @@ import "./style.css";
 
 function Layout() {
   const navigation = useNavigation();
+  const navigate = useNavigate();
   const user = useLoaderData<User>();
   const [error, setError] = useState("");
   async function logout() {
     try {
-      const response = await fetch("/api/auth/logout", { method: "POST" });
-      if (!response.ok) throw new Error();
+      await checkResponse(await fetchResponse("/api/auth/logout", { method: "POST" }));
       setAccess("");
-      location.replace("/login");
-    } catch {
-      setError("Не удалось выйти. Повторите попытку.");
+      await navigate("/login", { replace: true });
+    } catch (error) {
+      setError("Не удалось выйти. " + (error as Error).message);
     }
   }
   return (
@@ -87,6 +89,17 @@ function LoadError() {
     </div>
   );
 }
+function EditError() {
+  const error = useRouteError();
+  if (!(error instanceof ApiError) || error.status !== 404) return <LoadError />;
+  return (
+    <>
+      <h1 role="alert">Измерение не найдено</h1>
+      <Link to="/measurements">Вернуться в историю</Link>
+    </>
+  );
+}
+
 function Edit() {
   const entry = useLoaderData<Measurement>();
   return <MeasurementForm key={entry.id} entry={entry} />;
@@ -123,7 +136,7 @@ const router = createBrowserRouter([
         path: "/measurements/:id/edit",
         loader: ({ params }) => getMeasurement(params.id!),
         element: <Edit />,
-        errorElement: <LoadError />,
+        errorElement: <EditError />,
       },
       {
         path: "*",
